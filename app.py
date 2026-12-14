@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import duckdb
 import pandas as pd
@@ -18,10 +19,9 @@ PROJECT_ROOT = Path(__file__).parent
 MOVEMENT_COLORS = {"new": "#0f8f68", "expansion": "#2563eb", "reactivation": "#7c3aed", "contraction": "#c47f00", "churn": "#d14343"}
 
 
-@st.cache_data(show_spinner="Loading tested dbt marts...")
-def load_marts(database_path: str) -> dict[str, pd.DataFrame]:
+def read_marts(database_path: Path) -> dict[str, pd.DataFrame]:
     """Read dashboard data only from dbt materialized marts."""
-    connection = duckdb.connect(database_path, read_only=True)
+    connection = duckdb.connect(str(database_path), read_only=True)
     try:
         return {
             "mrr": connection.execute("SELECT * FROM mart_mrr_monthly ORDER BY movement_month").fetchdf(),
@@ -49,42 +49,39 @@ def month_labels(frame: pd.DataFrame, column: str) -> pd.DataFrame:
     return result
 
 
-def ensure_database() -> tuple[bool, str]:
-    """Build the local DuckDB marts when the app starts in a clean environment."""
-    if DATABASE_PATH.exists():
-        return True, ""
-    base_command = [
-        sys.executable,
-        "-m",
-        "dbt.cli.main",
-        "--project-dir",
-        "streaming_project",
-        "--profiles-dir",
-        ".",
-        "--no-use-colors",
-    ]
-    commands = [
-        [*base_command[:3], "seed", *base_command[3:]],
-        [*base_command[:3], "build", *base_command[3:], "--exclude", "resource_type:seed"],
-    ]
-    output = []
-    for command in commands:
-        result = subprocess.run(command, cwd=PROJECT_ROOT, capture_output=True, text=True, check=False)
-        output.extend([result.stdout, result.stderr])
-        if result.returncode != 0:
-            return False, "\n".join(output).strip()
-    return DATABASE_PATH.exists(), "dbt completed without creating the expected DuckDB database."
+@st.cache_data(show_spinner="Loading tested dbt marts...")
+def load_marts() -> dict[str, pd.DataFrame]:
+    """Reuse local marts or build a private database before exposing its data."""
+    if DATABASE_PATH.is_file():
+        try:
+            return read_marts(DATABASE_PATH)
+        except (duckdb.IOException, duckdb.CatalogException):
+            # A previous build may still hold the file or have left it incomplete.
+            pass
+
+    with TemporaryDirectory() as directory:
+        workspace = Path(directory)
+        # The dbt profile resolves the database relative to the command's cwd.
+        database = workspace / "streaming_project" / DATABASE_PATH.name
+        database.parent.mkdir()
+        options = [
+            "--project-dir", str(PROJECT_ROOT.resolve() / "streaming_project"),
+            "--profiles-dir", str(PROJECT_ROOT.resolve()),
+            "--target-path", str(workspace / "target"),
+            "--log-path", str(workspace / "logs"),
+            "--no-use-colors",
+        ]
+        for action in (["seed"], ["build", "--exclude", "resource_type:seed"]):
+            command = [sys.executable, "-m", "dbt.cli.main", *action, *options]
+            result = subprocess.run(command, cwd=workspace, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError("\n".join([result.stdout, result.stderr]).strip())
+        return read_marts(database)
 
 
 st.set_page_config(page_title="Subscription Analytics", page_icon="📈", layout="wide")
 st.title("Subscription Analytics")
 st.caption("A business view built from tested dbt marts in DuckDB.")
-
-database_ready, build_error = ensure_database()
-if not database_ready:
-    st.error("The tested dbt marts could not be built.")
-    st.code(build_error, language="text")
-    st.stop()
 
 with st.sidebar:
     st.header("Data product")
@@ -92,7 +89,13 @@ with st.sidebar:
     if st.button("Reload database"):
         st.cache_data.clear()
 
-marts = load_marts(str(DATABASE_PATH))
+try:
+    marts = load_marts()
+except RuntimeError as error:
+    st.error("The tested dbt marts could not be built.")
+    st.code(str(error), language="text")
+    st.stop()
+
 mrr = month_labels(marts["mrr"], "movement_month")
 nrr = month_labels(marts["nrr"], "movement_month")
 revenue = month_labels(marts["revenue"], "revenue_month")
