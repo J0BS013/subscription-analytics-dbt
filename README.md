@@ -2,7 +2,8 @@
 
 A local dbt project for subscription analytics. It loads versioned synthetic data into DuckDB and produces tested models for MRR, revenue, churn, retention, customer activity, and product events.
 
-**[Open the live demo →](https://subscription-analytics-dbt.streamlit.app/)**
+**[Open the live demo →](https://subscription-analytics-dbt.streamlit.app/)**<br>
+*If Streamlit is asleep, click “Yes, get this app back up!” and wait for the demo to load.*
 
 ## What it calculates
 
